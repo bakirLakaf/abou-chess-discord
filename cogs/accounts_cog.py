@@ -60,7 +60,12 @@ async def start_link(interaction: discord.Interaction, platform: str, username: 
             await interaction.followup.send(texts.LINK_TAKEN, ephemeral=True)
             return
 
-    code = f"ABOU-{random.randint(1000, 9999)}"
+    # إذا عندو طلب قديم لنفس الحساب، نعاودو نفس الكود (باش ما يبدّلش البروفايل مرة أخرى)
+    old = storage.load()["pending_links"].get(uid)
+    if old and old["platform"] == platform and old["username"].lower() == real.lower():
+        code = old["code"]
+    else:
+        code = f"ABOU-{random.randint(1000, 9999)}"
 
     def _save(data):
         data["pending_links"][uid] = {"platform": platform, "username": real, "code": code}
@@ -86,7 +91,9 @@ async def confirm_link(interaction: discord.Interaction):
         await interaction.followup.send("⚠️ المنصة ما جاوبتش، جرّب بعد دقيقة.", ephemeral=True)
         return
     if prof is None or code.lower() not in prof["text"].lower():
-        await interaction.followup.send(texts.LINK_CODE_MISSING.format(code=code), ephemeral=True)
+        check = (f"https://api.chess.com/pub/player/{username.lower()}" if platform == "chesscom"
+                 else f"https://lichess.org/api/user/{username}")
+        await interaction.followup.send(texts.LINK_CODE_MISSING.format(code=code, check=check), ephemeral=True)
         return
 
     rating = prof["rating"]
@@ -128,7 +135,7 @@ class UsernameModal(discord.ui.Modal):
 
 class ConfirmLinkView(discord.ui.View):
     def __init__(self):
-        super().__init__(timeout=1800)
+        super().__init__(timeout=3600)
 
     @discord.ui.button(label="أكّد", emoji="✅", style=discord.ButtonStyle.success)
     async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
