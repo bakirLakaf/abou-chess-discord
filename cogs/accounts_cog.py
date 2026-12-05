@@ -76,25 +76,30 @@ async def start_link(interaction: discord.Interaction, platform: str, username: 
     await interaction.followup.send(embed=e, view=ConfirmLinkView(), ephemeral=True)
 
 
-async def confirm_link(interaction: discord.Interaction):
-    """الخطوة 2: نقلّبو على الكود في البروفايل ونربطو."""
-    await interaction.response.defer(ephemeral=True, thinking=True)
-    uid = str(interaction.user.id)
+# الأعضاء اللي البوت راهو يتأكدلهم في الخلفية (باش ما نعاودوش نفس الخدمة)
+_checking: set[str] = set()
+CHECK_EVERY_SEC = 60      # Chess.com: نعاودو نشوفو كل دقيقة
+CHECK_MAX_TRIES = 12      # ... حتى 12 دقيقة (توكن الرد يعيش 15 دقيقة)
+
+
+async def _try_link(guild: discord.Guild, member: discord.Member) -> tuple[str, str]:
+    """
+    يحاول يربط الحساب مرة وحدة.
+    يرجع (الحالة، الرسالة): ok | missing | error | expired
+    """
+    uid = str(member.id)
     pending = storage.load()["pending_links"].get(uid)
     if not pending:
-        await interaction.followup.send("⌛ الطلب انتهى. عاود اضغط زر الربط.", ephemeral=True)
-        return
+        return "expired", "⌛ الطلب انتهى. عاود اضغط زر الربط."
     platform, username, code = pending["platform"], pending["username"], pending["code"]
     try:
         prof = await fetch_profile(platform, username)
     except (aiohttp.ClientError, asyncio.TimeoutError):
-        await interaction.followup.send("⚠️ المنصة ما جاوبتش، جرّب بعد دقيقة.", ephemeral=True)
-        return
+        return "error", "⚠️ المنصة ما جاوبتش، نعاود نجرّب."
     if prof is None or code.lower() not in prof["text"].lower():
         check = (f"https://api.chess.com/pub/player/{username.lower()}" if platform == "chesscom"
                  else f"https://lichess.org/api/user/{username}")
-        await interaction.followup.send(texts.LINK_CODE_MISSING.format(code=code, check=check), ephemeral=True)
-        return
+        return "missing", texts.LINK_CODE_MISSING.format(code=code, check=check)
 
     rating = prof["rating"]
     level = level_for_rating(rating)
@@ -105,20 +110,85 @@ async def confirm_link(interaction: discord.Interaction):
                               "level": level, "linked_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")}
     storage.mutate(_save)
 
-    member = interaction.user
     try:
-        linked_role = get_role(interaction.guild, "linked")
+        linked_role = get_role(guild, "linked")
         if linked_role:
             await member.add_roles(linked_role, reason="ربط حساب")
         await set_level_role(member, level, "ربط حساب")
     except discord.Forbidden:
         log.warning("ما قدرتش نعطي رتب الربط لـ %s", member)
 
-    await interaction.followup.send(texts.LINK_DONE.format(
-        username=prof["username"], platform=PLATFORM_NAMES[platform],
-        rating=rating or "بلا تصنيف", level=ROLE_NAMES.get(level, "—")), ephemeral=True)
-    await interaction.client.log_event(
-        f"🔗 {member.mention} ربط {PLATFORM_NAMES[platform]}: **{prof['username']}** ({rating})", "link")
+    return "ok", texts.LINK_DONE.format(username=prof["username"], platform=PLATFORM_NAMES[platform],
+                                        rating=rating or "بلا تصنيف", level=ROLE_NAMES.get(level, "—"))
+
+
+async def confirm_link(interaction: discord.Interaction):
+    """الخطوة 2: نقلّبو على الكود. إذا Chess.com مازال ما تحدّثش، البوت يعاود وحدو كل دقيقة."""
+    uid = str(interaction.user.id)
+    if uid in _checking:
+        await interaction.response.send_message(texts.LINK_ALREADY_CHECKING, ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True, thinking=True)
+    guild, member, bot = interaction.guild, interaction.user, interaction.client
+
+    status, msg = await _try_link(guild, member)
+    if status == "ok":
+        await interaction.followup.send(msg, ephemeral=True)
+        await _announce_link(bot, member)
+        return
+    pending = storage.load()["pending_links"].get(uid)
+    if status == "expired" or not pending or pending["platform"] != "chesscom":
+        # Lichess يتحدّث فورًا: ما نستناوش
+        await interaction.followup.send(msg, ephemeral=True)
+        return
+
+    # Chess.com: نستناو في الخلفية بلاصة ما العضو يضغط 20 مرة
+    waiting = await interaction.followup.send(texts.LINK_WAITING.format(code=pending["code"], minutes=CHECK_MAX_TRIES),
+                                              ephemeral=True, wait=True)
+    _checking.add(uid)
+    asyncio.create_task(_background_check(bot, guild, member, waiting))
+
+
+async def _background_check(bot, guild: discord.Guild, member: discord.Member, waiting: discord.WebhookMessage):
+    uid = str(member.id)
+    try:
+        for attempt in range(1, CHECK_MAX_TRIES + 1):
+            await asyncio.sleep(CHECK_EVERY_SEC)
+            status, msg = await _try_link(guild, member)
+            if status == "ok":
+                await _safe_edit(waiting, msg)
+                await _announce_link(bot, member)
+                return
+            if status == "expired":
+                await _safe_edit(waiting, msg)
+                return
+            if attempt % 3 == 0:  # نحدّثو الرسالة كل 3 دقايق باش العضو يعرف بلي راهو يخدم
+                pending = storage.load()["pending_links"].get(uid, {})
+                await _safe_edit(waiting, texts.LINK_WAITING_PROGRESS.format(
+                    code=pending.get("code", "؟"), done=attempt, total=CHECK_MAX_TRIES))
+        await _safe_edit(waiting, texts.LINK_GAVE_UP)
+    finally:
+        _checking.discard(uid)
+
+
+async def _safe_edit(message: discord.WebhookMessage, content: str):
+    try:
+        await message.edit(content=content)
+    except discord.HTTPException:
+        pass  # توكن الرد انتهى ولا الرسالة تحذفت
+
+
+async def _announce_link(bot, member: discord.Member):
+    link = storage.load()["links"].get(str(member.id), {})
+    await bot.log_event(
+        f"🔗 {member.mention} ربط {PLATFORM_NAMES.get(link.get('platform'), '?')}: "
+        f"**{link.get('username')}** ({link.get('rating')})", "link")
+    try:  # نحدّثو عدّاد الحسابات المربوطة
+        cog = bot.get_cog("VoiceCog")
+        if cog:
+            asyncio.create_task(cog.update_counters(member.guild))
+    except Exception:
+        pass
 
 
 class UsernameModal(discord.ui.Modal):
