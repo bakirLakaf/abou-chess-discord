@@ -93,6 +93,41 @@ def _normalize_text_name(name: str) -> str:
     return name.lower().replace(" ", "-")
 
 
+class ResetConfirmView(discord.ui.View):
+    """تأكيد /reset — دقيقة وحدة، ولصاحب الأمر برك."""
+
+    def __init__(self, cog: "SetupCog", owner_id: int):
+        super().__init__(timeout=60)
+        self.cog = cog
+        self.owner_id = owner_id
+
+    @discord.ui.button(label="إيه، احذف كلش وعاود ابني", emoji="🗑️", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.owner_id:
+            await interaction.response.send_message(texts.RESET_OWNER_ONLY, ephemeral=True)
+            return
+        self.stop()
+        await interaction.response.edit_message(content=texts.RESET_RUNNING, view=None)
+        guild, owner = interaction.guild, interaction.user
+        try:
+            report = await self.cog.full_reset(guild, owner)
+        except Exception:
+            log.exception("/reset فشل")
+            report = ["⚠️ صرا خطأ في الوسط — اكتب /setup باش تكمّل البناء (شوف logs/bot.log)"]
+        # القناة اللي كتبت فيها تحذفت، نبعثو النتيجة في الخاص + سجل البوت
+        text = texts.RESET_DONE + "\n" + "\n".join(report)
+        try:
+            await owner.send(text)
+        except discord.HTTPException:
+            pass
+        await self.cog.bot.log_event(f"♻️ {owner.mention} عاود بنى السيرفر من الصفر\n" + "\n".join(report), "system")
+
+    @discord.ui.button(label="لا، إلغاء", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        await interaction.response.edit_message(content="❎ تلغى. ما تحذف والو.", view=None)
+
+
 class SetupCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -109,41 +144,48 @@ class SetupCog(commands.Cog):
 
         await interaction.response.defer(ephemeral=True, thinking=True)
         guild = interaction.guild
-        state = storage.load()
-        report: list[str] = []
-
         try:
-            roles = await self._ensure_roles(guild, state, report)
-            self._persist(state)
-            channels = await self._ensure_channels(guild, state, roles, report)
-            self._persist(state)
-
-            await self._post_panels(guild, state, channels)
-            self._persist(state)
-
-            await self._configure_guild(guild, channels, report)
-            await self._ensure_automod(guild, roles, channels, report)
-
-            # المؤسس ياخذ رتبة الإدارة + العضو
-            if isinstance(interaction.user, discord.Member):
-                try:
-                    await interaction.user.add_roles(roles["admin"], roles["member"], reason="ABOU setup")
-                except discord.HTTPException:
-                    report.append("⚠️ ما قدرتش نعطيك رتبة الإدارة (رتبة البوت لازم تكون فوق).")
-
-            if delete_defaults:
-                await self._delete_defaults(guild, state, interaction.channel, report)
-            self._persist(state)
+            report = await self.build(guild, interaction.user, delete_defaults, interaction.channel)
         except discord.Forbidden:
             log.exception("صلاحيات ناقصة أثناء /setup")
-            await interaction.followup.send(
-                "⛔ البوت ما عندوش الصلاحيات الكافية. تأكد بلي عندو **Administrator** "
-                "ورتبتو هي الأعلى في Server Settings → Roles.", ephemeral=True)
+            await interaction.followup.send(texts.NO_PERMS, ephemeral=True)
             return
         except Exception:
             log.exception("خطأ أثناء /setup")
             await interaction.followup.send(texts.GENERIC_ERROR + " (شوف logs/bot.log)", ephemeral=True)
             return
+
+        summary = "✅ **السيرفر واجد!**\n" + "\n".join(report[-30:])
+        await interaction.followup.send(summary[:1900], ephemeral=True)
+        await self.bot.log_event(f"🛠️ {interaction.user.mention} شغّل /setup", "system")
+
+    # ================== البناء (مشترك بين /setup و /reset) ==================
+    async def build(self, guild: discord.Guild, invoker: discord.abc.User | None,
+                    delete_defaults: bool = False, current_channel=None) -> list[str]:
+        state = storage.load()
+        report: list[str] = []
+
+        roles = await self._ensure_roles(guild, state, report)
+        self._persist(state)
+        channels = await self._ensure_channels(guild, state, roles, report)
+        self._persist(state)
+
+        await self._post_panels(guild, state, channels)
+        self._persist(state)
+
+        await self._configure_guild(guild, channels, report)
+        await self._ensure_automod(guild, roles, channels, report)
+
+        # المؤسس ياخذ رتبة الإدارة + العضو
+        if isinstance(invoker, discord.Member):
+            try:
+                await invoker.add_roles(roles["admin"], roles["member"], reason="ABOU setup")
+            except discord.HTTPException:
+                report.append("⚠️ ما قدرتش نعطيك رتبة الإدارة (رتبة البوت لازم تكون فوق).")
+
+        if delete_defaults:
+            await self._delete_defaults(guild, state, current_channel, report)
+        self._persist(state)
 
         # تحديث العدّادات والترتيب في الخلفية (تبديل أسماء القنوات عندو حد في ديسكورد)
         for cog_name, method in (("VoiceCog", "update_counters"), ("AccountsCog", "update_leaderboard_message")):
@@ -153,9 +195,83 @@ class SetupCog(commands.Cog):
 
         if not report:
             report.append("كلش كان في بلاصتو، حدّثت الصلاحيات واللوحات.")
-        summary = "✅ **السيرفر واجد!**\n" + "\n".join(report[-30:])
-        await interaction.followup.send(summary[:1900], ephemeral=True)
-        await self.bot.log_event(f"🛠️ {interaction.user.mention} شغّل /setup", "system")
+        return report
+
+    # ================== الأمر /reset ==================
+    @app_commands.command(name="reset", description="⚠️ يحذف كل القنوات والرتب ويعاود يبني السيرفر من الصفر")
+    @app_commands.default_permissions(administrator=True)
+    @app_commands.guild_only()
+    async def reset(self, interaction: discord.Interaction):
+        if interaction.user.id != interaction.guild.owner_id:
+            await interaction.response.send_message(texts.RESET_OWNER_ONLY, ephemeral=True)
+            return
+        await interaction.response.send_message(texts.RESET_WARNING, view=ResetConfirmView(self, interaction.user.id),
+                                                ephemeral=True)
+
+    async def full_reset(self, guild: discord.Guild, owner: discord.Member) -> list[str]:
+        """يحذف كلش ويعاود يبني. الحسابات المربوطة والنقاط يبقاو."""
+        me = guild.me
+        deleted_channels = deleted_roles = 0
+
+        # 1) القنوات (العادية قبل، الفئات من بعد)
+        for channel in sorted(guild.channels, key=lambda c: isinstance(c, discord.CategoryChannel)):
+            try:
+                await channel.delete(reason=f"ABOU reset by {owner}")
+                deleted_channels += 1
+            except discord.HTTPException as e:
+                log.warning("ما قدرتش نحذف %s: %s", channel, e)
+
+        # 2) الرتب (ماشي @everyone، ماشي رتب البوتات، ماشي اللي فوق البوت)
+        for role in list(guild.roles):
+            if role.is_default() or role.managed or role >= me.top_role:
+                continue
+            try:
+                await role.delete(reason=f"ABOU reset by {owner}")
+                deleted_roles += 1
+            except discord.HTTPException as e:
+                log.warning("ما قدرتش نحذف الرتبة %s: %s", role, e)
+
+        # 3) قواعد AutoMod تاعنا (تنبيهاتها كانت رايحة للقناة القديمة) — تتعاود تتخلق
+        try:
+            for rule in await guild.fetch_automod_rules():
+                if rule.name.startswith("ABOU"):
+                    await rule.delete(reason="ABOU reset")
+        except discord.HTTPException as e:
+            log.warning("حذف AutoMod فشل: %s", e)
+
+        # نستناو شوية باش ديسكورد يحدّث الكاش (وما نلقاوش قنوات/رتب محذوفة بالاسم)
+        await asyncio.sleep(3)
+
+        # 4) ننساو IDs القديمة (نخليو الحسابات المربوطة والنقاط)
+        def _clear(data):
+            for key in ("roles", "channels", "categories", "messages", "tickets", "pending_links"):
+                data[key] = {}
+            data["puzzle"] = {}
+            data["temp_voice"] = []
+        storage.mutate(_clear)
+
+        # 5) نعاودو نبنيو
+        await self.build(guild, owner)
+
+        # 6) نرجّعو رتب الحسابات المربوطة
+        restored = 0
+        from cogs.welcome_cog import get_role, set_level_role
+        for uid, link in storage.load()["links"].items():
+            member = guild.get_member(int(uid))
+            if member is None:
+                continue
+            try:
+                extra = [r for r in (get_role(guild, "member"), get_role(guild, "linked")) if r]
+                if extra:
+                    await member.add_roles(*extra, reason="ABOU reset")
+                await set_level_role(member, link.get("level"), "ABOU reset")
+                restored += 1
+            except discord.HTTPException:
+                pass
+
+        return [f"🗑️ تحذفو {deleted_channels} قناة و {deleted_roles} رتبة",
+                "🏗️ السيرفر تبنى من جديد",
+                f"🔗 رجّعت الرتب لـ {restored} حساب مربوط"]
 
     @staticmethod
     def _persist(state: dict):
@@ -244,8 +360,13 @@ class SetupCog(commands.Cog):
                 ow = build_overwrites(guild, access, roles)
                 channel = guild.get_channel(state["channels"].get(key) or 0)
                 if channel is None:
-                    lookup = _normalize_text_name(name) if kind == "text" else name
-                    channel = discord.utils.get(category.channels, name=lookup)
+                    if access == "stat":
+                        # العدّاد اسمو يتبدّل (👥 الأعضاء: 12) — نقلّبو بالبداية قبل ":"
+                        prefix = name.split(":")[0]
+                        channel = next((c for c in category.channels if c.name.split(":")[0] == prefix), None)
+                    else:
+                        lookup = _normalize_text_name(name) if kind == "text" else name
+                        channel = discord.utils.get(category.channels, name=lookup)
 
                 limit = VOICE_LIMITS.get(key, 0)
                 if channel is None:

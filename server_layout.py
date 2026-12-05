@@ -34,8 +34,8 @@ LEVEL_ROLE_KEYS = [k for k, _ in LEVELS]
 # نص الزر في لوحة الرتب
 LEVEL_RANGES = {
     "lvl_beginner": "أقل من 1000",
-    "lvl_intermediate": "1000 – 1400",
-    "lvl_advanced": "1400 – 1900",
+    "lvl_intermediate": "من 1000 لـ 1400",
+    "lvl_advanced": "من 1400 لـ 1900",
     "lvl_expert": "فوق 1900",
 }
 
